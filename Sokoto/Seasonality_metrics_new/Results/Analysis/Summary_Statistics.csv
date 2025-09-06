@@ -1,0 +1,2 @@
+Method,Autocorrelation,Mann-Kendall Trend,Significant,Sen's Slope,Mann-Kendall p-value,ADF Statistic,ADF p-value,ADF Stationarity
+Growing Season Amplitude (GSA NDVI),Yes,Upward,True,0.0010726795403983968,0.02011905473444564,-4.990953762306772,2.3126466646432475e-05,Stationary

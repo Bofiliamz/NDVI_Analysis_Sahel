@@ -1,0 +1,9 @@
+Data: dat_sos_gsa
+Models:
+m_main: GSA_z ~ SOS_z + State + Year_c + Lat_c + Lon_c + (1 + SOS_z | PointID)
+m_inter: GSA_z ~ SOS_z * State + Year_c + Lat_c + Lon_c + (1 + SOS_z | PointID)
+        npar   AIC   BIC logLik deviance  Chisq Df Pr(>Chisq)    
+m_main    18 35718 35863 -17841    35682                         
+m_inter   27 35666 35883 -17806    35612 70.155  9   1.42e-11 ***
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1

@@ -1,0 +1,45 @@
+Linear mixed model fit by REML. t-tests use Satterthwaite's method ['lmerModLmerTest']
+Formula: GSA_z ~ SOS_z * State + Year_c + Lat_c + Lon_c + (1 + SOS_z |      PointID)
+   Data: dat_sos_gsa
+Control: lmerControl(optimizer = "bobyqa", optCtrl = list(maxfun = 2e+05))
+
+REML criterion at convergence: 35740
+
+Scaled residuals: 
+    Min      1Q  Median      3Q     Max 
+-5.2996 -0.6055 -0.0212  0.5911  6.0331 
+
+Random effects:
+ Groups   Name        Variance Std.Dev. Corr
+ PointID  (Intercept) 0.38972  0.6243       
+          SOS_z       0.01223  0.1106   0.08
+ Residual             0.23032  0.4799       
+Number of obs: 23000, groups:  PointID, 1000
+
+Fixed effects:
+               Estimate Std. Error         df t value Pr(>|t|)    
+(Intercept)   1.775e-03  2.013e-02  9.953e+02   0.088 0.929775    
+SOS_z        -4.846e-02  6.093e-03  1.273e+03  -7.953 4.00e-15 ***
+State1       -8.313e-01  8.971e-02  9.966e+02  -9.267  < 2e-16 ***
+State2       -5.284e-01  1.704e-01  9.900e+02  -3.101 0.001983 ** 
+State3       -1.185e+00  1.247e-01  9.879e+02  -9.503  < 2e-16 ***
+State4       -5.673e-01  6.912e-02  1.002e+03  -8.207 6.93e-16 ***
+State5        5.076e-01  6.082e-02  9.777e+02   8.346 2.39e-16 ***
+State6        6.745e-01  7.813e-02  9.859e+02   8.633  < 2e-16 ***
+State7        7.030e-01  1.685e-01  9.982e+02   4.172 3.28e-05 ***
+State8        8.397e-01  1.520e-01  9.928e+02   5.523 4.25e-08 ***
+State9       -5.171e-01  1.168e-01  1.007e+03  -4.428 1.05e-05 ***
+Year_c        6.950e-03  4.887e-04  2.200e+04  14.220  < 2e-16 ***
+Lat_c        -6.349e-01  3.272e-02  1.001e+03 -19.402  < 2e-16 ***
+Lon_c         3.941e-01  1.021e-01  9.927e+02   3.859 0.000121 ***
+SOS_z:State1 -3.748e-02  1.780e-02  1.105e+03  -2.105 0.035491 *  
+SOS_z:State2 -2.928e-03  1.689e-02  1.029e+03  -0.173 0.862408    
+SOS_z:State3 -5.011e-02  1.685e-02  9.976e+02  -2.974 0.003011 ** 
+SOS_z:State4 -8.357e-02  2.000e-02  1.654e+03  -4.179 3.07e-05 ***
+SOS_z:State5  9.432e-02  1.833e-02  1.142e+03   5.145 3.15e-07 ***
+SOS_z:State6  5.892e-02  2.007e-02  1.970e+03   2.936 0.003365 ** 
+SOS_z:State7 -1.622e-02  1.586e-02  7.298e+02  -1.023 0.306759    
+SOS_z:State8  4.651e-02  1.859e-02  1.346e+03   2.501 0.012487 *  
+SOS_z:State9 -3.855e-02  1.871e-02  1.504e+03  -2.061 0.039498 *  
+---
+Signif. codes:  0 ‘***’ 0.001 ‘**’ 0.01 ‘*’ 0.05 ‘.’ 0.1 ‘ ’ 1

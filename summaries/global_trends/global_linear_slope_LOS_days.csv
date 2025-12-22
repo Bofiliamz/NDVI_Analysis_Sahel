@@ -1,0 +1,2 @@
+metric,years_span,n_years,slope_per_yr,slope_LCL,slope_UCL,p_value
+LOS_days,22,23,-0.25002667984190097,-0.8340835626839634,0.3340302030001615,0.3834154899721012

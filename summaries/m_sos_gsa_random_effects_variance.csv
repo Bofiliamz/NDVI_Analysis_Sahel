@@ -1,0 +1,5 @@
+effect,group,term,estimate
+ran_pars,PointID,sd__(Intercept),0.6242783079588131
+ran_pars,PointID,cor__(Intercept).SOS_z,0.08243496229788196
+ran_pars,PointID,sd__SOS_z,0.1105882184600872
+ran_pars,Residual,sd__Observation,0.4799182046917468

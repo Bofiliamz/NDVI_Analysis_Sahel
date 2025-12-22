@@ -1,0 +1,1271 @@
+---
+title: "mems_modified"
+author: "FB"
+date: "2025-10-29"
+output: html_document
+---
+
+```{r}
+# ================================================================
+# ================================================================
+# NDVI PHENOLOGY: End-to-end mixed-effects workflow + plot suite
+# (updated: sum contrasts, EOS added, cleaned shapefile labels,
+# safer spaghetti line, consolidated helpers)
+# ================================================================
+
+
+## ---- A) Setup ----
+pkgs <- c(
+"tidyverse","data.table","lubridate","lme4","lmerTest","emmeans",
+"broom.mixed","performance","ggplot2","scales","glue","splines",
+"sf","patchwork","ggbeeswarm"
+)
+to_install <- setdiff(pkgs, rownames(installed.packages()))
+if (length(to_install)) install.packages(to_install, quiet = TRUE)
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+
+# Use sum-to-zero contrasts so per-state slopes are interpretable around the grand mean
+options(contrasts = c("contr.sum","contr.poly"))
+
+
+# ---- Paths (EDIT THIS) ----
+
+INPUT_BASE <- "G:/My Drive/NDVI_Analysis_Nigeria/SAHEL_SAVANNAH"
+OUT_DIR <- file.path(dirname(INPUT_BASE), "_mixed_models_out_R_m2")
+FIG_DIR <- file.path(OUT_DIR, "figs")
+SUM_DIR <- file.path(OUT_DIR, "summaries")
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(FIG_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(SUM_DIR, showWarnings = FALSE, recursive = TRUE)
+cat("Using OUT_DIR =", normalizePath(OUT_DIR), "\n")
+
+
+save_png <- function(name, width=7.5, height=5, dpi=200){
+fn <- file.path(FIG_DIR, paste0(name, ".png"))
+ggsave(fn, width=width, height=height, dpi=dpi, bg="white")
+message("Saved: ", fn)
+}
+
+
+`%||%` <- function(x, y) if (length(x) && !is.null(x)) x else y
+`%NA%` <- function(x, y) ifelse(is.na(x), y, x)
+
+# ----------------- Common helpers (defined once) -----------------
+safe_r2 <- function(m){
+out <- tryCatch(performance::r2(m), error=function(e) NULL)
+if (is.null(out)) tibble(R2_marginal = NA_real_, R2_conditional = NA_real_)
+else tibble(R2_marginal = suppressWarnings(as.numeric(out$R2_marginal)),
+R2_conditional = suppressWarnings(as.numeric(out$R2_conditional)))
+}
+
+
+standardize_emtrends <- function(df, state_col = "State"){
+nm <- names(df)
+trend <- (grep("trend$", nm, value = TRUE) %||% grep("trend", nm, value = TRUE))[1]
+se <- intersect(c("SE","SE."), nm)[1] %||% NA_character_
+lo <- intersect(c("lower.CL","asymp.LCL","LCL"), nm)[1] %||% NA_character_
+hi <- intersect(c("upper.CL","asymp.UCL","UCL"), nm)[1] %||% NA_character_
+pv <- intersect(c("p.value","p.value."), nm)[1] %||% NA_character_
+
+
+df %>%
+mutate(State = .data[[state_col]]) %>%
+transmute(
+State,
+slope_Year = .data[[trend]],
+SE = if (!is.na(se)) .data[[se]] else NA_real_,
+df = if ("df" %in% names(.)) .data[["df"]] else NA_real_,
+lower.CL = if (!is.na(lo)) .data[[lo]] else NA_real_,
+upper.CL = if (!is.na(hi)) .data[[hi]] else NA_real_,
+p.value = if (!is.na(pv)) .data[[pv]] else NA_real_
+)
+}
+
+
+get_point_slopes <- function(mod, d_ref){
+re <- ranef(mod, condVar = TRUE)$PointID
+tibble::tibble(
+PointID = rownames(re),
+b_intercept = re[, "(Intercept)"],
+b_year = if ("Year_c" %in% colnames(re)) re[, "Year_c"] else NA_real_
+) %>%
+dplyr::left_join(dplyr::distinct(d_ref, PointID, State, Latitude, Longitude), by = "PointID")
+}
+
+resid_acf_metric_fun <- function(dat, mname){
+req <- c(mname,"Year_c","Lat_c","Lon_c")
+if (!all(req %in% names(dat))) return(tibble(metric=mname, median_resid_ac1=NA_real_, n=0))
+df <- dat %>% tidyr::drop_na(all_of(req)) %>% arrange(PointID, Year)
+if (nrow(df) < 50) return(tibble(metric=mname, median_resid_ac1=NA_real_, n=0))
+ols <- lm(reformulate(c("Year_c","Lat_c","Lon_c"), mname), data = df)
+df$resid <- resid(ols)
+acs <- df %>% group_by(PointID) %>% summarise(ac1 = {
+z <- resid
+if (sum(!is.na(z)) < 5) NA_real_ else tryCatch(acf(z, plot=FALSE, lag.max=1)$acf[2], error=function(e) NA_real_)
+}, .groups = "drop")
+tibble(metric=mname, median_resid_ac1=median(acs$ac1, na.rm=TRUE), n=sum(!is.na(acs$ac1)))
+}
+
+```
+```{r}
+## ---- B) Import & DOY correction ----
+# smart DOY converters
+to_doy_smart <- function(x){
+if (is.character(x)) {
+dt <- suppressWarnings(lubridate::ymd(x, quiet = TRUE, tz = "UTC"))
+if (all(is.na(dt))) dt <- suppressWarnings(lubridate::ymd_hms(x, quiet = TRUE, tz = "UTC"))
+return(as.integer(lubridate::yday(dt)))
+}
+xn <- suppressWarnings(as.numeric(x))
+is_doy <- !is.na(xn) & xn >= 1 & xn <= 366
+is_serial <- !is.na(xn) & xn > 1000
+out <- rep(NA_integer_, length(xn))
+if (any(is_doy)) out[is_doy] <- as.integer(xn[is_doy])
+if (any(is_serial)) out[is_serial] <- as.integer(lubridate::yday(as.Date(xn[is_serial], origin="1899-12-30")))
+out
+}
+clip_1_366 <- function(z) ifelse(z < 1 | z > 366, NA, z)
+
+
+# find CSVs under <State>/Seasonality_metrics_new
+state_dirs <- list.dirs(INPUT_BASE, recursive = FALSE, full.names = TRUE)
+files <- unlist(lapply(state_dirs, function(sd){
+subdir <- file.path(sd, "Seasonality_metrics_new")
+if (dir.exists(subdir)) list.files(subdir, pattern="\\.csv$", full.names = TRUE) else character(0)
+}))
+stopifnot("No seasonality CSVs found under INPUT_BASE/*/Seasonality_metrics_new" = length(files) > 0)
+
+# read + harmonize
+DT_list <- lapply(files, function(fp){
+st <- basename(dirname(dirname(fp))) # State folder
+sm <- tools::file_path_sans_ext(basename(fp)) # sample stem
+dt <- tryCatch(data.table::fread(fp, showProgress=FALSE), error=function(e) return(NULL))
+if (is.null(dt) || !"Year" %in% names(dt)) return(NULL)
+
+
+num_cols <- intersect(c("Year","Latitude","Longitude","SOS NDVI","POS NDVI","EOS NDVI","LOS (Days)"), names(dt))
+if (length(num_cols)) dt[, (num_cols) := lapply(.SD, as.numeric), .SDcols = num_cols]
+
+
+# Ensure DOY columns exist
+if ("SOS Date_DOY" %in% names(dt)) dt[, SOS_DOY := as.integer(`SOS Date_DOY`)]
+if ("POS Date_DOY" %in% names(dt)) dt[, POS_DOY := as.integer(`POS Date_DOY`)]
+if ("EOS Date_DOY" %in% names(dt)) dt[, EOS_DOY := as.integer(`EOS Date_DOY`)]
+if (!"SOS_DOY" %in% names(dt) && "SOS Date" %in% names(dt)) dt[, SOS_DOY := to_doy_smart(`SOS Date`)]
+if (!"POS_DOY" %in% names(dt) && "POS Date" %in% names(dt)) dt[, POS_DOY := to_doy_smart(`POS Date`)]
+if (!"EOS_DOY" %in% names(dt) && "EOS Date" %in% names(dt)) dt[, EOS_DOY := to_doy_smart(`EOS Date`)]
+
+
+# GSA if POS/SOS NDVI exist
+if (!"GSA" %in% names(dt) && all(c("POS NDVI","SOS NDVI") %in% names(dt))){
+dt[, GSA := `POS NDVI` - `SOS NDVI`]
+}
+
+
+keep <- intersect(c("Year","Latitude","Longitude","SOS_DOY","POS_DOY","EOS_DOY","LOS (Days)","GSA"), names(dt))
+if (!length(keep)) return(NULL)
+dt <- dt[, ..keep]
+if ("LOS (Days)" %in% names(dt)) data.table::setnames(dt, "LOS (Days)", "LOS_days")
+
+
+# clip ranges
+for (v in intersect(c("SOS_DOY","POS_DOY","EOS_DOY"), names(dt))) dt[[v]] <- clip_1_366(dt[[v]])
+
+
+# IDs
+dt[, State := st]
+dt[, Sample := sm]
+dt[, PointID := paste(State,
+sprintf("%.5f", round(Latitude, 5)),
+sprintf("%.5f", round(Longitude,5)),
+sep = "_")]
+dt[]
+})
+
+
+d <- data.table::rbindlist(DT_list, use.names = TRUE, fill = TRUE)
+d <- d[!is.na(Year) & !is.na(Latitude) & !is.na(Longitude)]
+stopifnot("No rows after Year/Lat/Lon filtering" = nrow(d) > 0)
+
+# helpers for modeling
+d[, Year_c := Year - mean(Year, na.rm = TRUE)]
+d[, Lat_c := as.numeric(scale(Latitude))]
+d[, Lon_c := as.numeric(scale(Longitude))]
+if ("GSA" %in% names(d)) d[, GSA_z := as.numeric(scale(GSA))]
+
+
+# audit stats used for centering/scaling
+stats_scaling <- tibble::tibble(
+variable = c("Year","Latitude","Longitude", if ("GSA" %in% names(d)) "GSA" else NULL),
+mean = c(mean(d$Year, na.rm=TRUE),
+mean(d$Latitude, na.rm=TRUE),
+mean(d$Longitude, na.rm=TRUE),
+if ("GSA" %in% names(d)) mean(d$GSA, na.rm=TRUE) else NULL),
+sd = c(NA_real_, # Year only centered
+sd(d$Latitude, na.rm=TRUE),
+sd(d$Longitude, na.rm=TRUE),
+if ("GSA" %in% names(d)) sd(d$GSA, na.rm=TRUE) else NULL)
+)
+readr::write_csv(stats_scaling, file.path(OUT_DIR, "centering_scaling_stats.csv"))
+
+
+# save corrected tidy
+data.table::fwrite(d, file.path(OUT_DIR, "seasonality_tidy_all_FIXED.csv"))
+glue::glue("Tidy rows: {nrow(d)} | Points: {length(unique(d$PointID))} | States: {length(unique(d$State))}") |> print()
+
+
+```
+```{r}
+## ---- C) Autocorrelation checks (raw & residual) ----
+metrics <- intersect(c("SOS_DOY","EOS_DOY","LOS_days","GSA"), names(d))
+
+
+raw_acf_one <- function(df, col){
+z <- df[[col]]; if (sum(!is.na(z)) < 5) return(NA_real_)
+tryCatch(acf(z, plot=FALSE, na.action=na.pass, lag.max=1)$acf[2], error=function(e) NA_real_)
+}
+raw_acf_by_point <- lapply(metrics, function(m){
+d |>
+arrange(PointID, Year) |>
+group_by(PointID) |>
+summarise(metric=m, ac1 = raw_acf_one(cur_data_all(), m), .groups="drop")
+}) |> bind_rows()
+raw_summary <- raw_acf_by_point |>
+group_by(metric) |>
+summarise(n = sum(!is.na(ac1)),
+median_ac1 = median(ac1, na.rm=TRUE),
+p95 = quantile(ac1, .95, na.rm=TRUE))
+print(raw_summary)
+write.csv(raw_summary, file.path(OUT_DIR, "raw_acf_summary.csv"), row.names = FALSE)
+
+
+resid_summary <- bind_rows(lapply(metrics, function(m) resid_acf_metric_fun(d, m)))
+print(resid_summary)
+write.csv(resid_summary, file.path(OUT_DIR, "residual_acf_summary.csv"), row.names = FALSE)
+
+```
+```{r}
+## ---- D) Robust mixed models: linear year × state (with safe fallback) ----
+fit_robust <- function(resp, data) {
+data <- data %>% drop_na(all_of(c(resp,"Year_c","Lat_c","Lon_c","State","PointID")))
+if (nrow(data) < 50 || data %>% summarise(n_states=n_distinct(State), n_pts=n_distinct(PointID)) %>% pull(n_states) < 2) {
+return(list(model=NULL, per_state=NULL, note="Insufficient data"))
+}
+# main: fixed Year_c * State; uncorrelated random slope by PointID
+f_main <- as.formula(paste0(resp, " ~ Year_c * State + Lat_c + Lon_c + (Year_c || PointID)"))
+m <- try(lmer(f_main, data=data, REML=TRUE,
+control=lmerControl(optimizer="bobyqa", optCtrl=list(maxfun=2e5))), silent=TRUE)
+need_fallback <- inherits(m, "try-error") || isSingular(m, tol=1e-4)
+if (need_fallback) {
+f_fb <- as.formula(paste0(resp, " ~ Year_c * State + Lat_c + Lon_c + (1 | PointID)"))
+m <- lmer(f_fb, data=data, REML=TRUE,
+control=lmerControl(optimizer="bobyqa", optCtrl=list(maxfun=2e5)))
+}
+est <- try(emmeans::emtrends(m, ~ State, var = "Year_c") %>% as.data.frame(), silent=TRUE)
+list(model=m, per_state=if(inherits(est,"try-error")) NULL else est,
+note=if(need_fallback) "Used fallback: dropped random slope" else "OK")
+}
+
+
+results <- lapply(metrics, fit_robust, data=d)
+names(results) <- metrics
+
+
+# export model tables
+for (resp in names(results)) {
+res <- results[[resp]]; if (is.null(res$model)) next
+readr::write_csv(broom.mixed::tidy(res$model, conf.int=TRUE), file.path(OUT_DIR, paste0("coef_", resp, ".csv")))
+if (!is.null(res$per_state)) readr::write_csv(standardize_emtrends(res$per_state), file.path(OUT_DIR, paste0("per_state_trend_", resp, ".csv")))
+cat("\n===", resp, "=== ", res$note, "\n")
+print(performance::r2(res$model))
+}
+
+```
+```{r}
+## ---- E) Optional: vigor (GSA) effects on SOS/LOS/EOS ----
+if ("GSA_z" %in% names(d)) {
+dd <- d |> drop_na(SOS_DOY, Year_c, Lat_c, Lon_c, GSA_z, State, PointID)
+if (nrow(dd) >= 50) {
+m_sos_gsa <- lmer(SOS_DOY ~ Year_c * State + GSA_z + Lat_c + Lon_c + (Year_c || PointID),
+data=dd, REML=TRUE,
+control=lmerControl(optimizer="bobyqa", optCtrl=list(maxfun=2e5)))
+readr::write_csv(broom.mixed::tidy(m_sos_gsa, conf.int=TRUE), file.path(OUT_DIR,"coef_SOS_with_GSA.csv"))
+}
+dd2 <- d |> drop_na(LOS_days, Year_c, Lat_c, Lon_c, GSA_z, State, PointID)
+if (nrow(dd2) >= 50) {
+m_los_gsa <- lmer(LOS_days ~ Year_c * State + GSA_z + Lat_c + Lon_c + (Year_c || PointID),
+data=dd2, REML=TRUE,
+control=lmerControl(optimizer="bobyqa", optCtrl=list(maxfun=2e5)))
+readr::write_csv(broom.mixed::tidy(m_los_gsa, conf.int=TRUE), file.path(OUT_DIR,"coef_LOS_with_GSA.csv"))
+}
+dd3 <- d |> drop_na(EOS_DOY, Year_c, Lat_c, Lon_c, GSA_z, State, PointID)
+if (nrow(dd3) >= 50) {
+m_eos_gsa <- lmer(EOS_DOY ~ Year_c * State + GSA_z + Lat_c + Lon_c + (Year_c || PointID),
+data=dd3, REML=TRUE,
+control=lmerControl(optimizer="bobyqa", optCtrl=list(maxfun=2e5)))
+readr::write_csv(broom.mixed::tidy(m_eos_gsa, conf.int=TRUE), file.path(OUT_DIR,"coef_EOS_with_GSA.csv"))
+}
+}
+```
+
+```{r}
+## ---- F) Within-state heterogeneity: point-level random slopes ----
+for (resp in names(results)) {
+m <- results[[resp]]$model; if (is.null(m)) next
+rs <- get_point_slopes(m, d)
+readr::write_csv(rs, file.path(OUT_DIR, paste0("random_slopes_", resp, ".csv")))
+state_hte <- rs %>%
+group_by(State) %>%
+summarise(median_slope = median(b_year, na.rm=TRUE),
+iqr_slope = IQR(b_year, na.rm=TRUE),
+pct_advancing = mean(b_year < 0, na.rm=TRUE)*100,
+n_points = n(), .groups="drop")
+readr::write_csv(state_hte, file.path(OUT_DIR, paste0("within_state_heterogeneity_", resp, ".csv")))
+}
+
+```
+
+```{r}
+## ---- G) Plot suite (with fixes) ----
+pick_model <- function(resp){
+if (!is.null(results[[resp]]$model)) return(results[[resp]]$model)
+stop("No model for ", resp)
+}
+
+
+# 1) State trend lines (fixed-effects: per-state linear trends)
+plot_state_trends <- function(resp){
+m <- pick_model(resp)
+yr_grid <- seq(min(d$Year_c, na.rm=TRUE), max(d$Year_c, na.rm=TRUE), length.out=60)
+pg <- expand.grid(Year_c=yr_grid, Lat_c=0, Lon_c=0, State=sort(unique(d$State)))
+pg$fit <- predict(m, newdata=pg, re.form=NA, allow.new.levels=TRUE)
+ggplot(pg, aes(Year_c + mean(d$Year, na.rm=TRUE), fit, color=State)) +
+geom_line(linewidth=1) + theme_minimal() +
+labs(x="Year", y=resp, title=paste(resp, "trend by State (fixed-effects)")) -> p
+print(p); save_png(paste0(resp, "_state_trends"))
+}
+
+
+# 2) Caterpillar: distribution of per-point time slopes
+# 2) Per-point time slopes → easier histogram + density with key stats
+plot_slope_hist <- function(resp){
+m <- pick_model(resp)
+rs <- get_point_slopes(m, d) |> dplyr::filter(!is.na(b_year))
+if (nrow(rs) < 10) return(invisible())
+med <- median(rs$b_year, na.rm = TRUE)
+pneg <- mean(rs$b_year < 0, na.rm = TRUE) * 100
+ggplot(rs, aes(b_year)) +
+geom_histogram(bins = 50, alpha = 0.7) +
+geom_density(linewidth = 0.9, alpha = 0.6) +
+geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+geom_vline(xintercept = med, linewidth = 0.8) +
+theme_minimal() +
+labs(x = "Point slope (days/year or GSA/year)", y = "Count",
+title = paste(resp, ": distribution of point-level time slopes"),
+subtitle = paste0("Median = ", round(med, 3), "; % negative = ", round(pneg, 1), "%")) -> p
+print(p); save_png(paste0(resp, "_point_slope_hist"), width=7.2, height=4.8)
+}
+
+# 3) Slope map: where change is strongest (with shapefile labels fix)
+plot_slope_map <- function(resp, states_sf){
+m <- pick_model(resp)
+rs <- get_point_slopes(m, d) |> drop_na(Latitude, Longitude)
+if (nrow(rs) == 0) { message("No lat/lon for slope map: ", resp); return(invisible()) }
+pts_sf <- st_as_sf(rs, coords = c("Longitude","Latitude"), crs = 4326)
+bb <- st_bbox(pts_sf);
+expand_bbox <- function(bbox, frac = 0.05) {
+dx <- (bbox["xmax"] - bbox["xmin"]) * frac
+dy <- (bbox["ymax"] - bbox["ymin"]) * frac
+c(xmin = bbox["xmin"] - dx, ymin = bbox["ymin"] - dy,
+xmax = bbox["xmax"] + dx, ymax = bbox["ymax"] + dy)
+}
+bbx <- expand_bbox(bb, frac = 0.03)
+
+
+states_use <- states_sf %>% filter(StateKey %in% unique(d$StateKey))
+centroids <- st_point_on_surface(states_use)
+lab_df <- cbind(StateKey = states_use$StateKey |> as.character(),
+as.data.frame(st_coordinates(centroids)))
+
+
+p <- ggplot() +
+geom_sf(data = states_use, fill = NA, color = "grey60", linewidth = 0.3) +
+geom_sf(data = pts_sf, aes(color = b_year), size = 1.2, alpha = 0.95) +
+scale_color_gradient2(low="#2c7bb6", mid="gray85", high="#d7191c", midpoint=0,
+name = if (resp %in% c("SOS_DOY","EOS_DOY","LOS_days")) "Slope (days/year)" else "Slope (/year)") +
+coord_sf(xlim = c(bbx["xmin"], bbx["xmax"]), ylim = c(bbx["ymin"], bbx["ymax"]), expand = FALSE) +
+labs(title = paste(resp, ": point-level trend"), x = "Longitude", y = "Latitude") +
+geom_text(data = lab_df, aes(X, Y, label = StateKey), size = 3, color = "gray25") +
+theme_minimal()
+
+
+print(p); save_png(paste0(resp, "_slope_map"), width=7, height=6)
+}
+
+
+# 4) Observed vs fitted (calibration)
+plot_obs_vs_fit <- function(resp){
+m <- pick_model(resp)
+dd <- d |> drop_na(all_of(c(resp,"Year_c","Lat_c","Lon_c")))
+dd$fit <- predict(m) # conditional
+rng <- range(c(dd$fit, dd[[resp]]), na.rm=TRUE)
+ggplot(dd, aes(fit, .data[[resp]])) +
+geom_point(alpha=0.4, size=0.7) +
+geom_abline(slope=1, intercept=0, linetype="dashed") +
+coord_equal(xlim=rng, ylim=rng) + theme_minimal() +
+labs(x="Fitted", y="Observed", title=paste(resp, ": observed vs fitted")) -> p
+print(p); save_png(paste0(resp, "_obs_vs_fit"), width=6, height=5)
+}
+
+# 5) Spaghetti trajectories + grand-mean line
+# 5) Spaghetti trajectories + grand-mean line (points)
+plot_spaghetti <- function(resp){
+m <- pick_model(resp)
+dd <- d |> dplyr::filter(!is.na(.data[[resp]]))
+yr_grid <- seq(min(d$Year_c, na.rm=TRUE), max(d$Year_c, na.rm=TRUE), length.out=60)
+pred <- data.frame(Year_c=yr_grid, Lat_c=0, Lon_c=0, State = dd$State[1])
+pred$fit <- predict(m, newdata=pred, re.form=NA, allow.new.levels=TRUE)
+ggplot() +
+geom_line(data = dd |> arrange(Year), aes(Year, .data[[resp]], group=PointID),
+alpha=0.08, linewidth=0.25) +
+geom_line(data = pred, aes(Year_c + mean(d$Year, na.rm=TRUE), fit),
+color="black", linewidth=1.1) +
+theme_minimal() + labs(x="Year", y=resp, title=paste(resp, ": trajectories + mixed mean (points)")) -> p
+print(p); save_png(paste0(resp, "_spaghetti_points"))
+}
+
+
+# 5b) NEW: State-level trajectories (averaged per state per year) + fixed-effects mean
+plot_state_trajectories <- function(resp, facet = FALSE){
+m <- pick_model(resp)
+dd <- d |> dplyr::filter(!is.na(.data[[resp]]))
+# empirical state-year means
+sy <- dd |> dplyr::group_by(State, Year) |> dplyr::summarise(val = mean(.data[[resp]], na.rm=TRUE), .groups="drop")
+# grand-mean fixed effects line
+yr_grid <- seq(min(d$Year_c, na.rm=TRUE), max(d$Year_c, na.rm=TRUE), length.out=60)
+pred <- data.frame(Year_c=yr_grid, Lat_c=0, Lon_c=0, State = dd$State[1])
+pred$fit <- predict(m, newdata=pred, re.form=NA, allow.new.levels=TRUE)
+pred$Year <- pred$Year_c + mean(d$Year, na.rm=TRUE)
+
+
+if (!facet){
+p <- ggplot(sy, aes(Year, val, group = State, color = State)) +
+geom_line(alpha = 0.8, linewidth = 0.8) +
+geom_line(data = pred, aes(Year, fit), inherit.aes = FALSE, linewidth = 1.1) +
+theme_minimal() + labs(x = "Year", y = resp, title = paste(resp, ": state-level trajectories"))
+print(p); save_png(paste0(resp, "_state_trajectories_overlay"), width=8, height=5)
+} else {
+p <- ggplot(sy, aes(Year, val)) +
+geom_line(alpha = 0.9, linewidth = 0.8, color = "black") +
+facet_wrap(~ State) +
+theme_minimal() + labs(x = "Year", y = resp, title = paste(resp, ": state-level trajectories (facets)"))
+print(p); save_png(paste0(resp, "_state_trajectories_facets"), width=10, height=8)
+}
+}
+
+# 6) Decade boxes: distributional shifts
+# 6) Decade distribution: boxplot + beeswarm to reveal outliers clearly
+plot_decade_beeswarm <- function(resp){
+if (!resp %in% names(d)) return(invisible())
+dd <- d |> dplyr::filter(!is.na(.data[[resp]])) |> dplyr::mutate(decade = (Year %/% 10) * 10)
+if (nrow(dd) < 10) return(invisible())
+ggplot(dd, aes(factor(decade), .data[[resp]])) +
+geom_boxplot(outlier.shape = NA, width = 0.5) +
+ggbeeswarm::geom_quasirandom(alpha = 0.35, size = 0.9, width = 0.25) +
+theme_minimal() +
+labs(x = "Decade", y = resp, title = paste(resp, "by decade (with outliers)")) -> p
+print(p); save_png(paste0(resp, "_by_decade_beeswarm"), width=7, height=5)
+}
+
+
+# 7) Partial GSA effect (if model fit in block E)
+plot_partial_gsa <- function(resp, mod){
+if (is.null(mod)) return(invisible())
+dat <- d |> drop_na(all_of(c(resp,"GSA_z")))
+ggrid <- data.frame(
+Year_c=0, GSA_z = seq(quantile(dat$GSA_z, .02), quantile(dat$GSA_z, .98), length.out=60),
+Lat_c=0, Lon_c=0, State = dat$State[1]
+)
+ggrid$fit <- predict(mod, newdata=ggrid, re.form=NA)
+ggplot(ggrid, aes(GSA_z, fit)) + geom_line(linewidth=1) + theme_minimal() +
+labs(x="GSA (z)", y=resp, title=paste("Partial effect of GSA on", resp)) -> p
+print(p); save_png(paste0(resp, "_partial_GSA"), width=6.5, height=4.5)
+}
+
+
+# Run plot suite (EOS added)
+for (metric in c("SOS_DOY","EOS_DOY","LOS_days","GSA")){
+if (!metric %in% names(results)) next
+if (is.null(results[[metric]]$model)) next
+message("
+=== ", metric, " ===")
+try(plot_state_trends(metric), silent=TRUE)
+try(plot_slope_hist(metric), silent=TRUE) # replaced caterpillar
+try(plot_obs_vs_fit(metric), silent=TRUE)
+try(plot_spaghetti(metric), silent=TRUE)
+try(plot_state_trajectories(metric, facet = FALSE), silent=TRUE) # NEW overlay
+try(plot_state_trajectories(metric, facet = TRUE), silent=TRUE) # NEW facets
+try(plot_decade_beeswarm(metric), silent=TRUE) # replaced boxplots
+}
+
+```
+```{r}
+## ---- Shapefile load + slope maps (with cleaned labels) ----
+SHP_DIR <- "G:/My Drive/NDVI_Analysis_Nigeria/ngaadmbndaadm1osgof" # <-- EDIT THIS
+shp_files <- list.files(SHP_DIR, pattern = "\\.shp$", full.names = TRUE, recursive = TRUE)
+stopifnot("No .shp file found in SHP_DIR (check the path)" = length(shp_files) > 0)
+shp_path <- shp_files[1]
+states_sf <- suppressWarnings(st_read(shp_path, quiet = TRUE))
+if (!is.na(st_crs(states_sf)) && st_crs(states_sf)$epsg != 4326) states_sf <- st_transform(states_sf, 4326)
+
+
+# Try to detect a reasonable name column
+name_candidates <- names(states_sf)[stringr::str_detect(names(states_sf), stringr::regex("state|admin1|name", ignore_case = TRUE))]
+STATE_COL <- if (length(name_candidates)) name_candidates[1] else "STATE_NAME"
+stopifnot("STATE_COL not found in shapefile attributes" = STATE_COL %in% names(states_sf))
+
+
+normalize_name <- function(x) x |> as.character() |> stringr::str_trim() |> stringr::str_to_title() |> stringr::str_replace_all("\\s+", " ")
+states_sf <- states_sf |> mutate(StateKey = normalize_name(.data[[STATE_COL]]))
+if (exists("d")) { d <- d |> mutate(StateKey = normalize_name(State)); states_sf <- states_sf |> filter(StateKey %in% unique(d$StateKey)) }
+
+
+# Slope maps for all metrics (EOS included)
+for (metric in c("SOS_DOY","EOS_DOY","LOS_days","GSA")){
+if (!metric %in% names(results)) next
+if (is.null(results[[metric]]$model)) next
+try(plot_slope_map(metric, states_sf), silent = TRUE)
+}
+
+```
+
+```{r}
+# ============================================================
+# SUMMARIES FOR REPORT / PAPER
+# ============================================================
+metrics <- intersect(c("SOS_DOY","EOS_DOY","LOS_days","GSA"), names(d))
+
+
+## 1) FIXED-EFFECTS SUMMARY (per metric)
+fixed_tbl <- purrr::map_dfr(names(results), function(resp){
+m <- results[[resp]]$model
+if (is.null(m)) return(NULL)
+tdy <- broom.mixed::tidy(m, conf.int = TRUE) %>%
+filter(effect == "fixed") %>%
+mutate(metric = resp) %>%
+select(metric, term, estimate, std.error, statistic, p.value, conf.low, conf.high)
+r2 <- safe_r2(m)
+tibble(metric = resp, N = nobs(m)) %>% bind_cols(r2) %>% left_join(tdy, by = "metric")
+})
+readr::write_csv(fixed_tbl, file.path(SUM_DIR, "fixed_effects_summary.csv"))
+
+## 2) PER-STATE SLOPES (days/year, with SE/CI)
+per_state_tbl <- purrr::map_dfr(names(results), function(resp){
+ps <- results[[resp]]$per_state
+if (is.null(ps)) return(NULL)
+std <- standardize_emtrends(ps, state_col = "State")
+std %>% mutate(metric = resp) %>% select(metric, State, slope_Year, SE, df, lower.CL, upper.CL, p.value)
+})
+readr::write_csv(per_state_tbl, file.path(SUM_DIR, "per_state_slopes.csv"))
+
+
+## 3) RANDOM-EFFECT VARIANCE COMPONENTS
+re_var_tbl <- purrr::map_dfr(names(results), function(resp){
+m <- results[[resp]]$model; if (is.null(m)) return(NULL)
+vc <- as.data.frame(VarCorr(m))
+out <- vc %>%
+mutate(metric = resp,
+re_component = paste0(grp, "::", ifelse(is.na(var2) | var2=="",
+coalesce(var1, ""),
+paste(var1, var2, sep=":")))) %>%
+select(metric, re_group = grp, var1, var2, variance = vcov, sd = sdcor, re_component)
+res_row <- tibble(metric = resp, re_group = "Residual", var1 = NA, var2 = NA,
+variance = sigma(m)^2, sd = sigma(m), re_component = "Residual")
+bind_rows(out, res_row) %>% group_by(metric) %>% mutate(prop_variance = variance / sum(variance, na.rm=TRUE)) %>% ungroup()
+})
+readr::write_csv(re_var_tbl, file.path(SUM_DIR, "random_effects_variance.csv"))
+
+## 4) MODEL DIAGNOSTICS SUMMARY
+acf_diag <- purrr::map_dfr(metrics, ~resid_acf_metric_fun(d, .x))
+
+
+safe_singular <- function(m, tol = 1e-4){
+out <- tryCatch(performance::check_singularity(m, tolerance = tol), error=function(e) NA)
+if (is.logical(out) && length(out) == 1) return(out)
+if (is.list(out) && !is.null(out$singular)) return(isTRUE(out$singular))
+if (is.data.frame(out) && "singular" %in% names(out)) return(isTRUE(out$singular[1]))
+NA
+}
+
+
+diag_tbl <- purrr::map_dfr(names(results), function(resp){
+m <- results[[resp]]$model; if (is.null(m)) return(NULL)
+r2 <- safe_r2(m)
+tibble(
+metric = resp,
+N = nobs(m),
+n_states = d %>% summarise(n_states = n_distinct(State)) %>% pull(),
+n_points = d %>% summarise(n_points = n_distinct(PointID)) %>% pull(),
+singular = safe_singular(m, tol = 1e-4),
+converged = is.null(m@optinfo$conv$lme4$messages)
+) %>% bind_cols(r2)
+}) %>% left_join(acf_diag, by = "metric")
+readr::write_csv(diag_tbl, file.path(SUM_DIR, "model_diagnostics_summary.csv"))
+
+## 5) SPATIAL SUMMARIES OF POINT-LEVEL SLOPES
+point_slope_tbl <- purrr::map_dfr(names(results), function(resp){
+m <- results[[resp]]$model; if (is.null(m)) return(NULL)
+get_point_slopes(m, d) %>% mutate(metric = resp) %>% select(metric, PointID, State, Latitude, Longitude, b_intercept, b_year)
+})
+readr::write_csv(point_slope_tbl, file.path(SUM_DIR, "point_level_random_slopes.csv"))
+
+
+state_slope_summary <- point_slope_tbl %>%
+group_by(metric, State) %>%
+summarise(
+mean_slope = mean(b_year, na.rm=TRUE),
+sd_slope = sd(b_year, na.rm=TRUE),
+median_slope = median(b_year, na.rm=TRUE),
+iqr_slope = IQR(b_year, na.rm=TRUE),
+n_points = sum(!is.na(b_year)),
+.groups = "drop"
+)
+readr::write_csv(state_slope_summary, file.path(SUM_DIR, "state_level_slope_summary.csv"))
+
+
+## 6) CROSS-METRIC CORRELATIONS (optional, raw)
+metric_pairs <- list(c("SOS_DOY","EOS_days"), c("SOS_DOY","GSA"), c("LOS_days","GSA"), c("SOS_DOY","LOS_DOY"), c("EOS_DOY","LOS_days"), c("EOS_DOY","GSA"))
+cors_tbl <- purrr::map_dfr(metric_pairs, function(p){
+a <- p[1]; b <- p[2]
+if (!all(c(a,b) %in% names(d))) return(NULL)
+dd <- d %>% drop_na(all_of(c(a,b)))
+if (nrow(dd) < 10) return(NULL)
+ct <- cor.test(dd[[a]], dd[[b]])
+tibble(var1=a, var2=b, r=as.numeric(ct$estimate), p_value=ct$p.value, n=nrow(dd))
+})
+readr::write_csv(cors_tbl, file.path(SUM_DIR, "cross_metric_correlations.csv"))
+
+
+# session info for reproducibility
+writeLines(capture.output(sessionInfo()), file.path(OUT_DIR, "sessionInfo.txt"))
+
+
+message("\nSummaries written to: ", SUM_DIR)
+
+
+```
+
+```{r}
+# ============================================================
+# FIGURES: total change, heterogeneity summaries, violins
+# ============================================================
+metric_labels <- c(SOS_DOY="SOS (Day of Year)", EOS_DOY="EOS (Day of Year)",
+LOS_days="Length of Season (days)", GSA="NDVI amplitude (GSA)")
+
+
+theme_pub <- theme_minimal(base_size = 11) +
+theme(panel.grid.minor = element_blank(),
+plot.title = element_text(face="bold"),
+legend.title = element_text(face="bold"))
+
+
+# Load per-state slopes
+ps <- readr::read_csv(file.path(SUM_DIR, "per_state_slopes.csv"), show_col_types = FALSE)
+
+
+# Convert slope (per year) -> total change over the observed span
+years_span <- diff(range(d$Year, na.rm=TRUE))
+
+
+delta <- ps %>%
+mutate(total_change = slope_Year * years_span,
+lo = lower.CL * years_span,
+hi = upper.CL * years_span,
+sig = ifelse(is.na(p.value), NA_character_, ifelse(p.value < 0.05, "yes", "no"))) %>%
+mutate(metric = recode(metric, !!!metric_labels))
+
+
+# Order states within each metric by total change (largest to smallest)
+delta <- delta %>%
+group_by(metric) %>%
+arrange(desc(total_change), .by_group = TRUE) %>%
+mutate(State = factor(State, levels = unique(State))) %>%
+ungroup()
+
+
+p_delta <- ggplot(delta, aes(x = total_change, y = State, shape = sig)) +
+geom_point(size = 2) +
+geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0) +
+geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+facet_wrap(~ metric, scales = "free_x", ncol = 1) +
+labs(title = "Total change over observed period by State",
+subtitle = paste0("years span = ", years_span, " years"),
+x = "Total change (days or GSA units)", y = NULL, shape = "p < 0.05") +
+theme_pub
+
+
+ggsave(file.path(FIG_DIR, "total_change_by_state.png"), p_delta, width = 8, height = 10, dpi = 300, bg = "white")
+
+
+# Heterogeneity summary
+state_hte <- readr::read_csv(file.path(SUM_DIR, "state_level_slope_summary.csv"), show_col_types = FALSE) %>%
+mutate(metric = recode(metric, !!!metric_labels))
+
+
+p_hte_summary <- ggplot(state_hte, aes(x = State, y = median_slope)) +
+geom_point(size = 2) +
+geom_linerange(aes(ymin = median_slope - 0.5*iqr_slope,
+ymax = median_slope + 0.5*iqr_slope),
+linewidth = 0.6) +
+geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+coord_flip() +
+facet_wrap(~ metric, scales = "free_y") +
+labs(title = "Within-state heterogeneity of time slopes",
+subtitle = "Median slope ± 0.5×IQR of point-level random slopes (Year)",
+x = NULL, y = "Slope (days/year or GSA/year)") +
+theme_pub
+
+
+ggsave(file.path(FIG_DIR, "heterogeneity_summary_by_state.png"), p_hte_summary, width = 9, height = 8, dpi = 300, bg = "white")
+
+
+# Violin for a chosen metric (defaults to SOS; change as needed)
+ptslopes <- readr::read_csv(file.path(SUM_DIR, "point_level_random_slopes.csv"), show_col_types = FALSE) %>%
+filter(!is.na(b_year)) %>%
+mutate(metric = recode(metric, !!!metric_labels))
+
+
+metric_pick <- "EOS (Day of Year)" # choose any label from metric_labels
+pt_sel <- ptslopes %>% filter(metric == metric_pick)
+order_states <- pt_sel %>% group_by(State) %>% summarise(med = median(b_year, na.rm = TRUE), .groups="drop") %>% arrange(med) %>% pull(State)
+pt_sel$State <- factor(pt_sel$State, levels = order_states)
+
+
+p_violin <- ggplot(pt_sel, aes(State, b_year)) +
+geom_violin(fill = "grey88", color = "grey60", linewidth = 0.3, scale = "width") +
+stat_summary(fun = median, geom = "point", size = 1.8, color = "black") +
+geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+coord_flip() +
+labs(title = paste0("Within-state distribution of point slopes – ", metric_pick),
+x = NULL, y = "Point slope (days/year)") +
+theme_pub
+
+
+ggsave(file.path(FIG_DIR, "heterogeneity_violin_points_selected.png"), p_violin, width = 8, height = 7, dpi = 300, bg = "white")
+
+
+```
+```{r}
+## ---- H) Wrap-up ----
+cat("\n=== DONE ===\n")
+cat("Corrected tidy CSV: ", file.path(OUT_DIR, "seasonality_tidy_all_FIXED.csv"), "\n")
+cat("Scaling stats: ", file.path(OUT_DIR, "centering_scaling_stats.csv"), "\n")
+cat("ACF summaries: ", file.path(OUT_DIR, "raw_acf_summary.csv"), " & ",
+file.path(OUT_DIR, "residual_acf_summary.csv"), "\n")
+cat("Model tables: ", OUT_DIR, " (coef_*.csv, per_state_trend_*.csv)\n", sep="")
+cat("Random slopes: ", OUT_DIR, "/random_slopes_*.csv\n", sep="")
+cat("Summaries: ", SUM_DIR, "\n")
+cat("Figures: ", FIG_DIR, "\n")
+
+```
+```{r}
+# ==== Add-ons: beeswarm + diagnostics + EMTrends plots (appended) ====
+if (!requireNamespace("ggbeeswarm", quietly = TRUE)) install.packages("ggbeeswarm", quiet = TRUE)
+library(ggbeeswarm)
+
+
+`%||%` <- function(x, y) if (length(x) && !is.null(x)) x else y
+
+
+# --- Helpers reused ---
+safe_r2 <- function(m){
+out <- tryCatch(performance::r2(m), error=function(e) NULL)
+if (is.null(out)) tibble(R2_marginal = NA_real_, R2_conditional = NA_real_)
+else tibble(R2_marginal = suppressWarnings(as.numeric(out$R2_marginal)),
+R2_conditional = suppressWarnings(as.numeric(out$R2_conditional)))
+}
+
+
+standardize_emtrends <- function(df, state_col = "State"){
+nm <- names(df)
+trend <- (grep("trend$", nm, value = TRUE) %||% grep("trend", nm, value = TRUE))[1]
+se <- intersect(c("SE","SE."), nm)[1] %||% NA_character_
+lo <- intersect(c("lower.CL","asymp.LCL","LCL"), nm)[1] %||% NA_character_
+hi <- intersect(c("upper.CL","asymp.UCL","UCL"), nm)[1] %||% NA_character_
+pv <- intersect(c("p.value","p.value."), nm)[1] %||% NA_character_
+
+
+df %>%
+mutate(State = .data[[state_col]]) %>%
+transmute(
+State,
+slope_Year = .data[[trend]],
+SE = if (!is.na(se)) .data[[se]] else NA_real_,
+df = if ("df" %in% names(.)) .data[["df"]] else NA_real_,
+lower.CL = if (!is.na(lo)) .data[[lo]] else NA_real_,
+upper.CL = if (!is.na(hi)) .data[[hi]] else NA_real_,
+p.value = if (!is.na(pv)) .data[[pv]] else NA_real_
+)
+}
+
+
+pick_model <- function(resp){
+if (!is.null(results[[resp]]$model)) return(results[[resp]]$model)
+stop("No model for ", resp)
+}
+
+
+get_point_slopes <- function(mod){
+re <- ranef(mod, condVar = TRUE)$PointID
+tibble::tibble(
+PointID = rownames(re),
+b_intercept = re[, "(Intercept)"],
+b_year = if ("Year_c" %in% colnames(re)) re[, "Year_c"] else NA_real_
+) |>
+dplyr::left_join(dplyr::distinct(d, PointID, State, Latitude, Longitude), by = "PointID")
+}
+
+# --- 1) State-level trajectories (overlay + facets) ---
+plot_state_trajectories <- function(resp, facet = FALSE){
+m <- pick_model(resp)
+dd <- d |> dplyr::filter(!is.na(.data[[resp]]))
+sy <- dd |> dplyr::group_by(State, Year) |> dplyr::summarise(val = mean(.data[[resp]], na.rm=TRUE), .groups="drop")
+yr_grid <- seq(min(d$Year_c, na.rm=TRUE), max(d$Year_c, na.rm=TRUE), length.out=60)
+pred <- data.frame(Year_c=yr_grid, Lat_c=0, Lon_c=0, State = dd$State[1])
+pred$fit <- predict(m, newdata=pred, re.form=NA, allow.new.levels=TRUE)
+pred$Year <- pred$Year_c + mean(d$Year, na.rm=TRUE)
+
+
+if (!facet){
+p <- ggplot(sy, aes(Year, val, group = State, color = State)) +
+geom_line(alpha = 0.8, linewidth = 0.8) +
+geom_line(data = pred, aes(Year, fit), inherit.aes = FALSE, linewidth = 1.1) +
+theme_minimal() + labs(x = "Year", y = resp, title = paste(resp, ": state-level trajectories"))
+print(p); save_png(paste0(resp, "_state_trajectories_overlay"), width=8, height=5)
+} else {
+p <- ggplot(sy, aes(Year, val)) +
+geom_line(alpha = 0.9, linewidth = 0.8, color = "black") +
+facet_wrap(~ State) +
+theme_minimal() + labs(x = "Year", y = resp, title = paste(resp, ": state-level trajectories (facets)"))
+print(p); save_png(paste0(resp, "_state_trajectories_facets"), width=10, height=8)
+}
+}
+
+
+# --- 2) Per-point slope distribution (hist + density) ---
+plot_slope_hist <- function(resp){
+m <- pick_model(resp)
+rs <- get_point_slopes(m) |> dplyr::filter(!is.na(b_year))
+if (nrow(rs) < 10) return(invisible())
+med <- median(rs$b_year, na.rm = TRUE)
+pneg <- mean(rs$b_year < 0, na.rm = TRUE) * 100
+p <- ggplot(rs, aes(b_year)) +
+geom_histogram(bins = 50, alpha = 0.7) +
+geom_density(linewidth = 0.9, alpha = 0.6) +
+geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+geom_vline(xintercept = med, linewidth = 0.8) +
+theme_minimal() +
+labs(x = "Point slope (days/year or GSA/year)", y = "Count",
+title = paste(resp, ": distribution of point-level time slopes"),
+subtitle = paste0("Median = ", round(med, 3), "; % negative = ", round(pneg, 1), "%"))
+print(p); save_png(paste0(resp, "_point_slope_hist"), width=7.2, height=4.8)
+}
+
+# --- 3) Decade beeswarm (outliers visible) ---
+plot_decade_beeswarm <- function(resp){
+if (!resp %in% names(d)) return(invisible())
+dd <- d |> dplyr::filter(!is.na(.data[[resp]])) |> dplyr::mutate(decade = (Year %/% 10) * 10)
+if (nrow(dd) < 10) return(invisible())
+p <- ggplot(dd, aes(factor(decade), .data[[resp]])) +
+geom_boxplot(outlier.shape = NA, width = 0.5) +
+ggbeeswarm::geom_quasirandom(alpha = 0.35, size = 0.9, width = 0.25) +
+theme_minimal() +
+labs(x = "Decade", y = resp, title = paste(resp, "by decade (with outliers)"))
+print(p); save_png(paste0(resp, "_by_decade_beeswarm"), width=7, height=5)
+}
+
+
+# --- 4) EMTrends (state slopes with CI) ---
+plot_emtrends <- function(resp){
+res <- results[[resp]]; if (is.null(res$model) || is.null(res$per_state)) return(invisible())
+std <- standardize_emtrends(res$per_state)
+std$State <- factor(std$State, levels = std$State[order(std$slope_Year)])
+p <- ggplot(std, aes(slope_Year, State)) +
+geom_point(size = 1.8) +
+geom_errorbarh(aes(xmin = lower.CL, xmax = upper.CL), height = 0) +
+geom_vline(xintercept = 0, linetype = "dashed", color = "grey50") +
+theme_minimal() + labs(title = paste(resp, ": EMTrends (state slopes ± 95% CI)"),
+x = "Slope (per year)", y = NULL)
+print(p); save_png(paste0(resp, "_emtrends"), width=7.2, height=9)
+}
+
+
+# --- 5) Residual diagnostics ---
+plot_resid_diagnostics <- function(resp){
+m <- pick_model(resp)
+dd <- d |> tidyr::drop_na(all_of(c(resp,"Year_c","Lat_c","Lon_c")))
+dd$resid <- residuals(m)
+dd$fitted <- fitted(m)
+
+
+p1 <- ggplot(dd, aes(fitted, resid)) +
+geom_point(alpha = 0.35, size = 0.6) +
+geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+theme_minimal() + labs(title = paste(resp, ": Residuals vs Fitted"), x = "Fitted", y = "Residuals")
+
+
+qq <- qqnorm(dd$resid, plot.it = FALSE)
+p2 <- ggplot(data.frame(x = qq$x, y = qq$y), aes(x, y)) +
+geom_point(alpha = 0.4, size = 0.7) +
+geom_abline(slope = 1, intercept = 0) +
+theme_minimal() + labs(title = paste(resp, ": Normal Q-Q"), x = "Theoretical Q", y = "Sample Q")
+
+
+ggsave(file.path(FIG_DIR, paste0(resp, "_diag_resid_fitted.png")), p1, width=6.5, height=5, dpi=200, bg="white")
+ggsave(file.path(FIG_DIR, paste0(resp, "_diag_qq.png")), p2, width=6.0, height=5, dpi=200, bg="white")
+}
+
+
+pooled_acf_by_point <- function(mod, max_lag = 8){
+df <- d |> dplyr::arrange(PointID, Year)
+df$cond_resid <- residuals(mod)
+out <- df |> dplyr::group_by(PointID) |> dplyr::group_modify(~{
+z <- .x$cond_resid
+if (length(na.omit(z)) < (max_lag+2)) return(tibble(lag = integer(), acf = numeric()))
+ac <- tryCatch(acf(z, plot = FALSE, na.action = na.pass, lag.max = max_lag)$acf, error = function(e) NA)
+if (all(is.na(ac))) return(tibble(lag = integer(), acf = numeric()))
+tibble(lag = 0:max_lag, acf = as.numeric(ac))
+}) |> dplyr::ungroup()
+out
+}
+
+plot_resid_acf <- function(resp, max_lag = 8){
+m <- pick_model(resp)
+acf_df <- pooled_acf_by_point(m, max_lag = max_lag)
+if (nrow(acf_df) == 0) return(invisible())
+agg <- acf_df %>% group_by(lag) %>% summarise(mean_acf = mean(acf, na.rm=TRUE),
+q25 = quantile(acf, .25, na.rm=TRUE),
+q75 = quantile(acf, .75, na.rm=TRUE), .groups="drop")
+p <- ggplot(agg, aes(lag, mean_acf)) +
+geom_ribbon(aes(ymin = q25, ymax = q75), alpha = 0.2) +
+geom_line(linewidth = 0.9) +
+geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+theme_minimal() + labs(title = paste(resp, ": residual ACF (pooled across points)"), x = "Lag", y = "ACF")
+print(p); save_png(paste0(resp, "_resid_acf"), width=6.8, height=4.8)
+}
+
+
+# --- Run the new plot set for all metrics (includes EOS) ---
+for (metric in c("SOS_DOY","EOS_DOY","LOS_days","GSA")){
+if (!metric %in% names(results)) next
+if (is.null(results[[metric]]$model)) next
+plot_state_trajectories(metric, facet = FALSE)
+plot_state_trajectories(metric, facet = TRUE)
+plot_slope_hist(metric)
+plot_emtrends(metric)
+plot_resid_diagnostics(metric)
+plot_resid_acf(metric, 8)
+plot_decade_beeswarm(metric)
+}
+
+
+```
+```{r}
+# === Extra plots: EMTrends + residual diagnostics + ACF ribbons ===
+for (metric in c("SOS_DOY","EOS_DOY","LOS_days","GSA")) {
+  if (!metric %in% names(results)) next
+  if (is.null(results[[metric]]$model)) next
+  try(plot_emtrends_slopes(metric),      silent = TRUE)
+  try(plot_residual_diagnostics(metric), silent = TRUE)
+  try(plot_residual_acf_summary(metric), silent = TRUE)
+}
+```
+
+
+
+
+
+```{r}
+# =========================
+# Mixed-effects (asymptotic df) - VERBOSE
+# =========================
+suppressPackageStartupMessages({
+  library(lme4)
+  library(lmerTest)
+  library(emmeans)
+  library(broom.mixed)
+  library(dplyr)
+  library(readr)
+  library(purrr)
+  library(tidyr)
+  library(glue)
+  library(ggplot2)
+})
+
+# ---- emmeans options (FAST) ----
+emm_options(lmer.df = "asymptotic")
+
+# =========================
+# Setup
+# =========================
+ok_dir <- tryCatch({
+  dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+  TRUE
+}, error = function(e) { message("dir.create error: ", e$message); FALSE })
+
+if (!dir.exists(OUT_DIR)) {
+  stop("OUT_DIR does not exist or cannot be created: ", OUT_DIR,
+       "\nIf using Colab, ensure Drive is mounted and path is correct.")
+}
+cat("Using OUT_DIR = ", normalizePath(OUT_DIR), "\n")
+cat("Existing files in OUT_DIR:\n")
+print(tryCatch(list.files(OUT_DIR, recursive = TRUE), error=function(e) character(0)))
+
+# Data checks
+if (!exists("d") || !is.data.frame(d)) stop("Data frame `d` not found.")
+req_cols <- c("Year","State","PointID","Latitude","Longitude")
+missing_cols <- setdiff(req_cols, names(d))
+if (length(missing_cols)) stop("`d` is missing required columns: ", paste(missing_cols, collapse=", "))
+
+metrics <- intersect(c("SOS_DOY","EOS_DOY","LOS_days","GSA"), names(d))
+if (length(metrics) == 0) stop("No response columns present among SOS_DOY, EOS_DOY, LOS_days, GSA.")
+
+# Ensure centered/scaled predictors exist
+if (!"Year_c" %in% names(d))  d <- d %>% mutate(Year_c = scale(Year, center=TRUE, scale=FALSE)[,1])
+if (!"Lat_c"  %in% names(d))  d <- d %>% mutate(Lat_c  = scale(Latitude, center=TRUE, scale=TRUE)[,1])
+if (!"Lon_c"  %in% names(d))  d <- d %>% mutate(Lon_c  = scale(Longitude, center=TRUE, scale=TRUE)[,1])
+
+cat("Prepared predictors: Year_c, Lat_c, Lon_c\n")
+cat("Metrics to model: ", paste(metrics, collapse=", "), "\n")
+
+```
+
+```{r}
+# =========================
+# Fit nested models & LRT
+# =========================
+fit_pair <- function(resp){
+  df <- d %>% drop_na(all_of(c(resp, "Year_c","State","PointID","Lat_c","Lon_c")))
+  if (nrow(df) < 100) {
+    message(glue("Skipping {resp}: only {nrow(df)} usable rows (<100)."))
+    return(NULL)
+  }
+  message(glue("Fitting models for {resp} on {nrow(df)} rows ..."))
+
+  f_main  <- as.formula(glue("{resp} ~ Year_c + State + Lat_c + Lon_c + (1 + Year_c | PointID) + (1 | State)"))
+  f_inter <- as.formula(glue("{resp} ~ Year_c * State + Lat_c + Lon_c + (1 + Year_c | PointID) + (1 | State)"))
+
+  m1 <- lmer(f_main,  data=df, REML=FALSE)
+  m2 <- lmer(f_inter, data=df, REML=FALSE)
+
+  lrt <- anova(m1, m2)
+
+  # Choose best and refit with REML for variance components/inference
+  best <- if (lrt$`Pr(>Chisq)`[2] < 0.05) {
+    message(glue("  -> Keeping interaction Year_c:State for {resp} (p={signif(lrt$`Pr(>Chisq)`[2],3)})"))
+    lmer(update(f_inter, . ~ .), data=df, REML=TRUE)
+  } else {
+    message(glue("  -> No interaction needed for {resp} (p={signif(lrt$`Pr(>Chisq)`[2],3)})"))
+    lmer(update(f_main,  . ~ .), data=df, REML=TRUE)
+  }
+
+  list(resp=resp, m1=m1, m2=m2, lrt=lrt, best=best, data=df)
+}
+
+results <- purrr::map(metrics, fit_pair) %>% purrr::compact()
+if (length(results) == 0) stop("No models were fitted (all metrics skipped).")
+
+cat("Fitted models for: ", paste(purrr::map_chr(results, "resp"), collapse=", "), "\n")
+
+```
+```{r}
+# =========================
+# Summaries to CSVs
+# =========================
+# (a) LRT results
+lrt_tbl <- purrr::map_dfr(results, function(x){
+  tibble(
+    metric = x$resp,
+    df_main  = x$lrt$Df[1],     AIC_main  = x$lrt$AIC[1],
+    df_inter = x$lrt$Df[2],     AIC_inter = x$lrt$AIC[2],
+    Chisq    = x$lrt$Chisq[2],  p_LRT     = x$lrt$`Pr(>Chisq)`[2],
+    interaction_kept = p_LRT < 0.05
+  )
+})
+out_lrt <- file.path(OUT_DIR, "anova_lrt_yearXstate.csv")
+write_csv(lrt_tbl, out_lrt)
+cat("Wrote: ", out_lrt, " (", nrow(lrt_tbl), " rows)\n", sep="")
+print(head(lrt_tbl, 5))
+
+# (b) Fixed effects of the chosen model (with CIs)
+fixef_tbl <- purrr::map_dfr(
+  results,
+  ~ broom.mixed::tidy(.x$best, effects="fixed", conf.int=TRUE) %>% mutate(metric=.x$resp)
+) %>% relocate(metric)
+out_fixef <- file.path(OUT_DIR, "fixed_effects_best_model.csv")
+write_csv(fixef_tbl, out_fixef)
+cat("Wrote: ", out_fixef, " (", nrow(fixef_tbl), " rows)\n", sep="")
+print(head(fixef_tbl, 5))
+
+cat("Files currently in OUT_DIR (after summaries):\n")
+print(tryCatch(list.files(OUT_DIR, recursive = TRUE), error=function(e) character(0)))
+
+
+```
+
+```{r}
+# =========================
+# Robust emtrends standardizer
+# =========================
+.standardize_emtrends <- function(emg, metric, have_state = TRUE) {
+  sm <- as.data.frame(summary(emg, infer = c(TRUE, TRUE), adjust = "none"))
+
+  trend_col <- grep("trend$", names(sm), value = TRUE)[1]
+  if (is.na(trend_col) && "estimate" %in% names(sm)) trend_col <- "estimate"
+  if (is.na(trend_col)) stop("Could not find slope column from emtrends() output.")
+
+  if (!"lower.CL" %in% names(sm)) {
+    if ("asymp.LCL" %in% names(sm)) sm$lower.CL <- sm$asymp.LCL
+    if ("LCL"       %in% names(sm)) sm$lower.CL <- sm$LCL
+  }
+  if (!"upper.CL" %in% names(sm)) {
+    if ("asymp.UCL" %in% names(sm)) sm$upper.CL <- sm$asymp.UCL
+    if ("UCL"       %in% names(sm)) sm$upper.CL <- sm$UCL
+  }
+  if (!"p.value" %in% names(sm)) sm$p.value <- NA_real_
+  if (!"df" %in% names(sm))      sm$df      <- NA_real_
+
+  sm %>%
+    mutate(metric = metric,
+           State  = if (have_state && "State" %in% names(sm)) State else "(common)") %>%
+    transmute(metric, State,
+              slope_Year = .data[[trend_col]],
+              SE = SE, df = df,
+              lower.CL = lower.CL, upper.CL = upper.CL,
+              p.value = p.value)
+}
+
+```
+```{r}
+# =========================
+# Per-state (or common) Year slopes
+# =========================
+state_slopes <- purrr::map_dfr(results, function(x){
+  keep_inter <- lrt_tbl %>% filter(metric == x$resp) %>% pull(interaction_kept)
+  if (keep_inter) {
+    emg <- emtrends(x$best, ~ State, var = "Year_c")
+    .standardize_emtrends(emg, metric = x$resp, have_state = TRUE)
+  } else {
+    emg <- emtrends(x$best, ~ 1,     var = "Year_c")
+    .standardize_emtrends(emg, metric = x$resp, have_state = FALSE)
+  }
+})
+
+out_slopes <- file.path(OUT_DIR, "per_state_or_common_slopes.csv")
+write_csv(state_slopes, out_slopes)
+cat("Wrote: ", out_slopes, " (", nrow(state_slopes), " rows)\n", sep="")
+print(head(state_slopes, 5))
+
+cat("Files currently in OUT_DIR (after slopes):\n")
+print(tryCatch(list.files(OUT_DIR, recursive = TRUE), error=function(e) character(0)))
+```
+```{r}
+# =========================
+# Optional: quick dot + CI plots for each metric
+# =========================
+plot_dir <- file.path(OUT_DIR, "plots")
+dir.create(plot_dir, showWarnings = FALSE)
+
+if (nrow(state_slopes) > 0) {
+  for (m in unique(state_slopes$metric)) {
+    dd <- state_slopes %>% filter(metric == m)
+    if (nrow(dd) == 0) next
+    p <- ggplot(dd, aes(x = slope_Year, y = reorder(State, slope_Year))) +
+      geom_point() +
+      geom_errorbarh(aes(xmin = lower.CL, xmax = upper.CL), height = 0) +
+      geom_vline(xintercept = 0, linetype = "dashed") +
+      labs(title = glue("{m}: Year slopes by State"),
+           x = "Slope (per year)", y = "State") +
+      theme_minimal(base_size = 12)
+    fp <- file.path(plot_dir, glue("slopes_{m}.png"))
+    ggsave(filename = fp, p, width = 7, height = 5, dpi = 300)
+    cat("Saved plot: ", fp, "\n", sep = "")
+  }
+} else {
+  message("No rows in state_slopes; skipping plots.")
+}
+
+cat("Final listing in OUT_DIR:\n")
+print(tryCatch(list.files(OUT_DIR, recursive = TRUE), error=function(e) character(0)))
+cat("All done. Outputs in: ", normalizePath(OUT_DIR), "\n")
+```
+
+
+
+
+
+
+
+
+```{r}
+# --- QUICK DIAG: where am I writing & do I have data? ---
+cat("getwd()            = ", getwd(), "\n")
+cat("OUT_DIR (intended) = ", OUT_DIR, "\n")
+cat("OUT_DIR exists?     ", dir.exists(OUT_DIR), "\n\n")
+
+# Show a few column names to confirm metric names
+cat("First 20 column names in d:\n")
+print(head(names(d), 20))
+
+# Are canonical metric columns present?
+needed <- c("SOS_DOY","EOS_DOY","LOS_days","GSA")
+cat("\nHave canonical metrics?\n")
+print(needed %in% names(d))
+
+# If canonical names missing, rename from your raw headers (common mapping):
+rename_map <- c("SOS Date_DOY" = "SOS_DOY",
+                "EOS Date_DOY" = "EOS_DOY",
+                "LOS (Days)"   = "LOS_days",
+                "POS Date_DOY" = "POS_DOY")  # optional
+keep_names <- names(d)
+overlap <- intersect(names(rename_map), keep_names)
+if (length(overlap) > 0) {
+  d <- dplyr::rename(d, !!!setNames(rename_map[overlap], names(rename_map)[overlap]))
+  cat("\nRenamed columns -> now have:\n")
+  print(needed %in% names(d))
+}
+
+# Recompute metrics vector exactly as used
+metrics <- intersect(c("SOS_DOY","EOS_DOY","LOS_days","GSA"), names(d))
+cat("\nmetrics to fit = ", paste(metrics, collapse=", "), "\n")
+
+# If you already ran the fit code, what did we get?
+if (exists("results")) {
+  cat("\nlength(results) = ", length(results), "\n")
+  if (length(results) > 0) {
+    # Peek at LRT table if it exists; otherwise build it from results
+    if (!exists("lrt_tbl")) {
+      lrt_tbl <- purrr::map_dfr(results, function(x){
+        tibble(
+          metric = x$resp,
+          df_main  = x$lrt$Df[1],     AIC_main  = x$lrt$AIC[1],
+          df_inter = x$lrt$Df[2],     AIC_inter = x$lrt$AIC[2],
+          Chisq    = x$lrt$Chisq[2],  p_LRT     = x$lrt$`Pr(>Chisq)`[2],
+          interaction_kept = p_LRT < 0.05
+        )
+      })
+    }
+    print(head(lrt_tbl, 10))
+  }
+} else {
+  cat("\n`results` not found. Run the model-fitting chunk first.\n")
+}
+
+# List whatever is already in OUT_DIR
+cat("\nFiles currently in OUT_DIR:\n")
+print(list.files(OUT_DIR, recursive = TRUE, full.names = TRUE))
+```
+
+
+
